@@ -141,20 +141,23 @@ security triage, where it matches the 8B while calling it on ~16 % of items.
 
 **Multi-source prompt-injection training (leave-one-source-out).** `scripts/convert_pi_multi.py`
 builds a capped, class-balanced, de-duplicated set from four public sources (deepset, safe-guard,
-jackhhao, PromptShield) and writes LOSO splits. One fold run so far: train on deepset + jackhhao +
-PromptShield (2660 rows, 2 epochs, one seed), test on the held-out safe-guard source (n=944, majority
-baseline 0.529):
+jackhhao, PromptShield) and writes LOSO splits. Each fold trains on the other three sources
+(2 epochs, seed 0, one run per fold) and is tested on the held-out source:
 
-| model | held-out safe-guard accuracy | ECE |
-|---|---|---|
-| `llm-v2` (single source: deepset only), full 2060-row split | 0.59 (majority 0.684) | 0.41 |
-| LOSO multi-source adapter, balanced 944-row sample | **0.768** | 0.225 |
-| Llama-3.1-8B few-shot (balanced 400-row sample) | 0.925 | n/a |
+| held-out source | n | accuracy [95% CI] | majority baseline | ECE |
+|---|---|---|---|---|
+| deepset | 660 | 0.814 [0.782, 0.842] | 0.605 | 0.185 |
+| safe-guard | 944 | 0.768 [0.740, 0.794] | 0.529 | 0.225 |
+| jackhhao | 1000 | 0.874 [0.852, 0.893] | 0.616 | 0.121 |
+| PromptShield | 1000 | 0.751 [0.723, 0.777] | 0.500 | 0.245 |
 
-Training on several sources lifts held-out transfer well above its majority baseline, but it still
-trails the 8B, and calibration on the held-out source is poor (ECE 0.225). The test samples differ
-(944 vs 2060 vs 400 rows), so this is directional, not a paired comparison. Only one fold and one
-seed were run; the other three folds are not done. No adapter from this is published.
+Every held-out source lands 15-25 points above its majority baseline, so training on several
+sources does transfer, unlike the single-source `llm-v2` (0.59 on safe-guard, below its 0.684
+baseline). Compared on the same source, the safe-guard fold (0.768) still trails the 8B (0.925, a
+different 400-row sample), and calibration on a held-out source is poor (ECE 0.12-0.25), so the
+calibrator's risk guarantee should not be trusted off-distribution. The 8B was not rerun on the
+other three folds, so there is no head-to-head there. One seed per fold: differences of a few points
+between folds are not meaningful. No adapter from this is published.
 
 **New escalation signals do not fix the OOD problem.** Seed-ensemble disagreement and kNN/Mahalanobis
 distance on the encoder embedding (`scripts/ood_signals.py`), AUROC for ranking wrong answers above
