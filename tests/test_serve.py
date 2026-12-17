@@ -303,6 +303,100 @@ class HardeningTest(unittest.TestCase):
             _os.unlink(path)
 
 
+class EscalationCacheBatchTest(unittest.TestCase):
+    """Per-domain escalation policy, /v1/evaluate LRU cache, and /v1/evaluate_batch."""
+
+    BODY = {"state": "x", "domain": "soc",
+            "questions": {"q": {"type": "boolean", "instructions": "i"}}}
+
+    def _app(self, **env):
+        import haruspex.serve as S
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.calls = 0
+        outer = self
+
+        def decide(row):
+            outer.calls += 1
+            return {"type": "boolean", "label": "yes", "probability": 0.5,
+                    "abstain": True, "route": "escalate"}
+        orig = S.Router.model
+        S.Router.model = lambda self, domain: self._cache.setdefault(
+            self.resolve(domain), type("M", (), {"decide": staticmethod(decide)})())
+
+        def restore():   # after the test: build_app's warm-up thread may still call the patch
+            S.Router.model = orig
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+        return S.build_app({"web": "W", "soc": "S"}, default="web")
+
+    def test_policy_defaults_and_env_override(self):
+        from haruspex.config import escalation_policy
+        p = escalation_policy()
+        self.assertEqual((p["soc"], p["guide"], p["web"], p["network"]),
+                         ("human", "human", "llm", "llm"))
+        os.environ["HARUSPEX_ESCALATION"] = "soc=llm,web=bogus"
+        try:
+            p = escalation_policy()
+        finally:
+            del os.environ["HARUSPEX_ESCALATION"]
+        self.assertEqual((p["soc"], p["web"]), ("llm", "llm"))
+
+    def test_abstain_gets_escalate_to(self):
+        from starlette.testclient import TestClient
+        c = TestClient(self._app())
+        a = c.post("/v1/evaluate", json=self.BODY).json()["answers"]["q"]
+        self.assertEqual(a["escalate_to"], "human")
+        self.assertEqual(a["route"], "escalate")   # existing field untouched
+        web = c.post("/v1/evaluate", json={**self.BODY, "domain": "web"}).json()
+        self.assertEqual(web["answers"]["q"]["escalate_to"], "llm")
+
+    def test_cache_hit_is_flagged_and_skips_model(self):
+        from starlette.testclient import TestClient
+        c = TestClient(self._app())
+        first = c.post("/v1/evaluate", json=self.BODY).json()
+        second = c.post("/v1/evaluate", json=self.BODY).json()
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["answers"], first["answers"])
+        self.assertEqual(self.calls, 1)
+        # a different domain is a different key
+        c.post("/v1/evaluate", json={**self.BODY, "domain": "web"})
+        self.assertEqual(self.calls, 2)
+
+    def test_cache_disabled_with_zero(self):
+        from starlette.testclient import TestClient
+        c = TestClient(self._app(HARUSPEX_CACHE_SIZE="0"))
+        c.post("/v1/evaluate", json=self.BODY)
+        r = c.post("/v1/evaluate", json=self.BODY).json()
+        self.assertFalse(r["cached"])
+        self.assertEqual(self.calls, 2)
+
+    def test_lru_evicts_oldest(self):
+        from haruspex.serve import LRUCache
+        c = LRUCache(2)
+        c.put("a", 1)
+        c.put("b", 2)
+        c.get("a")
+        c.put("c", 3)
+        self.assertEqual((c.get("a"), c.get("b"), c.get("c")), (1, None, 3))
+        self.assertEqual(len(c), 2)
+
+    def test_batch(self):
+        from starlette.testclient import TestClient
+        c = TestClient(self._app())
+        r = c.post("/v1/evaluate_batch", json={"requests": [self.BODY, "junk"]})
+        self.assertEqual(r.status_code, 200)
+        results = r.json()["results"]
+        self.assertEqual([x["status"] for x in results], [200, 400])
+        self.assertEqual(results[0]["answers"]["q"]["escalate_to"], "human")
+        self.assertEqual(c.post("/v1/evaluate_batch", json={"requests": "x"}).status_code, 400)
+
+
 class InputValidationTest(unittest.TestCase):
     """Malformed or oversized requests get a clean 4xx, never a 500 or an OOM."""
 

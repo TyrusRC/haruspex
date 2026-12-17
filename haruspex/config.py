@@ -14,6 +14,27 @@ import os
 
 DEFAULT_MODEL = "fastino/GLiNER2.5-Decide"
 
+# Where a caller should send a verdict Haruspex abstained on. docs/benchmark.md: the
+# cascade (abstentions -> a larger LLM) helped on web/dast/cloud/mobile/network, but the
+# 8B is worse than Haruspex on abstained GUIDE cases, so soc/guide go to a human.
+ESCALATION_TARGETS = ("human", "llm")
+ESCALATION_POLICY: dict[str, str] = {
+    "web": "llm", "dast": "llm", "cloud": "llm", "mobile": "llm", "network": "llm",
+    "soc": "human", "guide": "human",
+}
+DEFAULT_ESCALATION = "human"   # unlisted domain: the conservative choice
+
+
+def escalation_policy() -> dict[str, str]:
+    """ESCALATION_POLICY overridden by HARUSPEX_ESCALATION=`soc=llm,web=human`.
+    Unknown targets are ignored (the built-in policy stands)."""
+    policy = dict(ESCALATION_POLICY)
+    for part in os.environ.get("HARUSPEX_ESCALATION", "").replace(";", ",").split(","):
+        dom, sep, target = part.partition("=")
+        if sep and target.strip() in ESCALATION_TARGETS and dom.strip():
+            policy[dom.strip()] = target.strip()
+    return policy
+
 
 def resolve_model(path: str = "") -> str:
     """The model id/dir to load: explicit arg > env > default base."""

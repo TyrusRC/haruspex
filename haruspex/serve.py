@@ -13,7 +13,10 @@ Request  (Jev / TypeSafe shape):
                                "criteria": {true,false} | {opt:desc} | [low,high] } } }
 Response:
   { "model": "haruspex", "domain": "<resolved>",
-    "answers": { "<name>": { ...calibrated verdict... } } }
+    "answers": { "<name>": { ...calibrated verdict... } }, "cached": bool }
+An abstaining verdict also carries `escalate_to` ("human"|"llm"), per-domain policy from
+config.ESCALATION_POLICY / HARUSPEX_ESCALATION. POST /v1/evaluate_batch takes
+{"requests": [<request>, ...]} and returns {"results": [{"status": n, ...response}, ...]}.
 
 One ~0.5B model cannot hold every security domain in a single adapter (cross-domain
 interference breaks a merged adapter's clean boundaries). The router keeps a shared
@@ -52,12 +55,66 @@ MAX_QUESTIONS = 64
 #                                  source. The raw `state` is NOT logged (it may be
 #                                  sensitive finding/code content) — only its length.
 import collections
+import copy
+import hashlib
 import hmac
 import threading
 import time
 
 _METRICS_LOCK = threading.Lock()
 _METRICS = collections.Counter()
+
+# Optional /v1/evaluate result cache: HARUSPEX_CACHE_SIZE=<entries> (default below, 0 = off).
+DEFAULT_CACHE_SIZE = 256
+# Cap on requests per /v1/evaluate_batch call (each is still bounded by the per-request limits).
+MAX_BATCH_REQUESTS = 16
+
+
+class LRUCache:
+    """Small bounded, thread-safe LRU. maxsize <= 0 disables it (get misses, put no-ops)."""
+
+    def __init__(self, maxsize: int):
+        self.maxsize = max(0, maxsize)
+        self._data: collections.OrderedDict[str, object] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str):
+        with self._lock:
+            if key not in self._data:
+                return None
+            self._data.move_to_end(key)
+            return self._data[key]
+
+    def put(self, key: str, value) -> None:
+        if not self.maxsize:
+            return
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+def cache_key(state, questions: dict, domain: str) -> str:
+    """Hash of the canonical (sorted-key) request JSON plus the resolved domain."""
+    canonical = json.dumps({"state": state, "questions": questions}, sort_keys=True,
+                           separators=(",", ":"), default=str)
+    return hashlib.sha256(f"{domain}\0{canonical}".encode()).hexdigest()
+
+
+def annotate_escalation(answers: dict, domain: str, policy: dict[str, str]) -> dict:
+    """Add `escalate_to` ("human"|"llm") to every abstaining verdict; other fields untouched."""
+    from .config import DEFAULT_ESCALATION
+    target = policy.get(domain, DEFAULT_ESCALATION)
+    for a in answers.values():
+        if isinstance(a, dict) and a.get("abstain"):
+            a["escalate_to"] = target
+    return answers
+
 
 # Keyword signals that infer a domain when a request carries NO explicit `domain`
 # (the "smart switch" fallback). Add a domain here as data, not code. Inference runs
@@ -263,6 +320,13 @@ def build_app(adapters: dict[str, str], default: str = "web"):
     api_key = os.environ.get("HARUSPEX_API_KEY", "").strip()
     audit_path = os.environ.get("HARUSPEX_AUDIT_LOG", "").strip()
     _audit_lock = threading.Lock()
+    from .config import escalation_policy
+    policy = escalation_policy()
+    try:
+        cache_size = int(os.environ.get("HARUSPEX_CACHE_SIZE", DEFAULT_CACHE_SIZE))
+    except ValueError:
+        cache_size = DEFAULT_CACHE_SIZE
+    cache = LRUCache(cache_size)
 
     def _audit(domain, source, questions, answers, rejected_reason=None):
         if not audit_path:
@@ -311,28 +375,26 @@ def build_app(adapters: dict[str, str], default: str = "web"):
                 return None
         return bytes(buf)
 
-    async def evaluate(request):
-        if api_key:
-            auth = request.headers.get("authorization", "")
-            # constant-time: a plain != leaks the key's matching prefix length via timing
-            if not hmac.compare_digest(auth.encode(), f"Bearer {api_key}".encode()):
-                with _METRICS_LOCK:
-                    _METRICS["requests_unauthorized"] += 1
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
-        raw = await _read_body(request)
-        if raw is None:
-            return _bad(413, f"body larger than {MAX_BODY_BYTES} bytes")
-        try:
-            body = json.loads(raw)
-        except ValueError:
-            return _bad(400, "body is not valid JSON")
+    def _unauthorized(request):
+        if not api_key:
+            return None
+        auth = request.headers.get("authorization", "")
+        # constant-time: a plain != leaks the key's matching prefix length via timing
+        if hmac.compare_digest(auth.encode(), f"Bearer {api_key}".encode()):
+            return None
+        with _METRICS_LOCK:
+            _METRICS["requests_unauthorized"] += 1
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+    async def _evaluate_body(body) -> tuple[int, dict]:
+        """One validated-by-shape request body -> (status, payload)."""
         if not isinstance(body, dict) or not isinstance(body.get("questions") or {}, dict):
-            return _bad(400, "body must be an object with a 'questions' object")
+            return _bad_payload(400, "body must be an object with a 'questions' object")
         state = body.get("state", "")
         n_state = state_len(state)
         questions = body.get("questions") or {}
         if len(questions) > MAX_QUESTIONS:
-            return _bad(413, f"too many questions ({len(questions)} > {MAX_QUESTIONS})")
+            return _bad_payload(413, f"too many questions ({len(questions)} > {MAX_QUESTIONS})")
         with _METRICS_LOCK:
             _METRICS["requests_total"] += 1
         if n_state > MAX_STATE_CHARS:
@@ -343,20 +405,75 @@ def build_app(adapters: dict[str, str], default: str = "web"):
             err = {"error": f"state too large ({n_state} chars > {MAX_STATE_CHARS} limit)"}
             answers = {name: dict(err) for name in questions}
             _audit(None, "rejected", questions, answers, rejected_reason="oversized_state")
-            return JSONResponse({"model": body.get("model") or served_name,
-                                 "domain": None, "domain_source": "rejected",
-                                 "answers": answers}, status_code=413)
+            return 413, {"model": body.get("model") or served_name,
+                         "domain": None, "domain_source": "rejected", "answers": answers}
         hint = body.get("domain")
         domain, source = router.route(hint if isinstance(hint, str) else None, state)
         with _METRICS_LOCK:
             _METRICS[f"requests_domain_{domain}"] += 1
-        # model loading and inference are blocking: keep them off the event loop so one
-        # slow request does not stall every other connection
-        m = await run_in_threadpool(router.model, domain)
-        answers = await run_in_threadpool(answer_questions, m, state, questions)
+        key = cache_key(state, questions, domain)
+        answers = cache.get(key)
+        cached = answers is not None
+        if cached:
+            with _METRICS_LOCK:
+                _METRICS["cache_hits"] += 1
+            answers = copy.deepcopy(answers)
+        else:
+            # model loading and inference are blocking: keep them off the event loop so one
+            # slow request does not stall every other connection
+            m = await run_in_threadpool(router.model, domain)
+            answers = annotate_escalation(
+                await run_in_threadpool(answer_questions, m, state, questions), domain, policy)
+            if cache.maxsize:
+                with _METRICS_LOCK:
+                    _METRICS["cache_misses"] += 1
+                cache.put(key, copy.deepcopy(answers))
         _audit(domain, source, questions, answers)
-        return JSONResponse({"model": body.get("model") or served_name,
-                             "domain": domain, "domain_source": source, "answers": answers})
+        return 200, {"model": body.get("model") or served_name, "domain": domain,
+                     "domain_source": source, "answers": answers, "cached": cached}
+
+    def _bad_payload(status, msg):
+        with _METRICS_LOCK:
+            _METRICS[f"requests_rejected_{status}"] += 1
+        return status, {"error": msg}
+
+    async def evaluate(request):
+        denied = _unauthorized(request)
+        if denied:
+            return denied
+        raw = await _read_body(request)
+        if raw is None:
+            return _bad(413, f"body larger than {MAX_BODY_BYTES} bytes")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return _bad(400, "body is not valid JSON")
+        status, payload = await _evaluate_body(body)
+        return JSONResponse(payload, status_code=status)
+
+    async def evaluate_batch(request):
+        """{"requests": [<evaluate body>, ...]} -> {"results": [{"status", ...payload}, ...]};
+        a bad item is a per-item error, never a failed batch."""
+        denied = _unauthorized(request)
+        if denied:
+            return denied
+        raw = await _read_body(request)
+        if raw is None:
+            return _bad(413, f"body larger than {MAX_BODY_BYTES} bytes")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return _bad(400, "body is not valid JSON")
+        items = body.get("requests") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            return _bad(400, "body must be an object with a 'requests' list")
+        if len(items) > MAX_BATCH_REQUESTS:
+            return _bad(413, f"too many requests ({len(items)} > {MAX_BATCH_REQUESTS})")
+        results = []
+        for item in items:
+            status, payload = await _evaluate_body(item)
+            results.append({"status": status, **payload})
+        return JSONResponse({"results": results})
 
     # Warm the default adapter off the main thread so app creation is instant.
     # A first request before it finishes waits on the load lock (same as MCP).
@@ -368,6 +485,7 @@ def build_app(adapters: dict[str, str], default: str = "web"):
         # /v1/evaluate = native Jev shape; /v1/systemone = TypeSafe shape; same contract.
         Route("/v1/evaluate", evaluate, methods=["POST"]),
         Route("/v1/systemone", evaluate, methods=["POST"]),
+        Route("/v1/evaluate_batch", evaluate_batch, methods=["POST"]),
     ])
 
 
