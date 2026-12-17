@@ -84,6 +84,89 @@ class NoveltyGate:
         return cls(np.load(d / "ood_train.npy").astype(np.float32), meta["cal_scores"], meta["alpha"])
 
 
+# ---- escalation signals: pure functions over arrays ------------------------------
+# The novelty gate and top-1 confidence both fail to separate right from wrong answers
+# on a shifted distribution (docs/benchmark.md, llm-v2). These are two further signals,
+# each a score where HIGHER means "less trustworthy"; `auroc` measures how well a score
+# ranks wrong predictions above correct ones.
+
+
+def ensemble_disagreement(member_probs, kind: str = "tv") -> np.ndarray:
+    """Seed-ensemble disagreement per item. member_probs: [n_items, n_members, n_labels]
+    softmax probabilities. kind: "tv" = mean pairwise total variation between members,
+    "range" = max - min of the mean-top label's probability, "var" = variance of it."""
+    p = np.asarray(member_probs, dtype=np.float64)
+    if p.ndim != 3:
+        raise ValueError("member_probs must be [n_items, n_members, n_labels]")
+    if kind == "tv":
+        m = p.shape[1]
+        if m < 2:
+            return np.zeros(p.shape[0])
+        tv = 0.5 * np.abs(p[:, :, None, :] - p[:, None, :, :]).sum(-1)    # [n, m, m]
+        return tv.sum((1, 2)) / (m * (m - 1))
+    top = p.mean(1).argmax(-1)
+    q = np.take_along_axis(p, top[:, None, None], axis=2)[:, :, 0]         # [n, m]
+    if kind == "range":
+        return q.max(1) - q.min(1)
+    if kind == "var":
+        return q.var(1)
+    raise ValueError(f"unknown disagreement kind {kind!r}")
+
+
+def _unit(x) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    n = np.linalg.norm(x, axis=-1, keepdims=True)
+    return x / np.where(n == 0, 1.0, n)
+
+
+def knn_distance(train, queries, k: int = 5) -> np.ndarray:
+    """Mean cosine distance from each query to its k nearest training embeddings."""
+    t, q = _unit(train), _unit(queries)
+    if len(t) == 0:
+        raise ValueError("knn_distance needs at least one training embedding")
+    d = 1.0 - q @ t.T
+    k = min(k, d.shape[1])
+    return np.sort(np.partition(d, k - 1, axis=1)[:, :k], axis=1).mean(1)
+
+
+def fit_mahalanobis(train, shrinkage: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
+    """(mean, precision) of the training embeddings. The covariance is shrunk toward a
+    scaled identity so it stays invertible when n_train is below the embedding width."""
+    x = np.asarray(train, dtype=np.float64)
+    mean = x.mean(0)
+    cov = np.cov(x - mean, rowvar=False) if len(x) > 1 else np.eye(x.shape[1])
+    cov = np.atleast_2d(cov)
+    cov = (1 - shrinkage) * cov + shrinkage * (np.trace(cov) / cov.shape[0]) * np.eye(cov.shape[0])
+    return mean, np.linalg.pinv(cov)
+
+
+def mahalanobis_distance(queries, mean, precision) -> np.ndarray:
+    """Mahalanobis distance of each query to the fitted training distribution."""
+    d = np.asarray(queries, dtype=np.float64) - mean
+    return np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", d, precision, d), 0.0))
+
+
+def auroc(scores, is_positive) -> float:
+    """P(a random positive outscores a random negative), ties counted half (Mann-Whitney).
+    NaN when either class is empty."""
+    s = np.asarray(scores, dtype=np.float64)
+    y = np.asarray(is_positive, dtype=bool)
+    n_pos, n_neg = int(y.sum()), int((~y).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = np.argsort(s, kind="mergesort")
+    sorted_s = s[order]
+    ranks = np.empty(len(s))
+    i = 0
+    while i < len(s):                       # average ranks over tied scores
+        j = i
+        while j + 1 < len(s) and sorted_s[j + 1] == sorted_s[i]:
+            j += 1
+        ranks[order[i:j + 1]] = (i + j) / 2 + 1
+        i = j + 1
+    return float((ranks[y].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+
 def main():
     import argparse
 
