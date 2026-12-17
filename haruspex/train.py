@@ -16,13 +16,14 @@ import argparse
 import json
 from pathlib import Path
 
-from .data import load_rows, to_input_example
+from .data import decision_text, load_rows, to_input_example
 
 
 def train(base: str, rows, out: str, *, mode="lora", epochs=3, max_steps=-1,
           batch_size=4, grad_accum=1, lora_r=16, lora_alpha=32, logging_steps=5,
           grad_checkpoint=None, max_len=None, seed=0, sanity_gate=True,
-          gate_domain="web", save_every=0, resume=False, lr=1e-4):
+          gate_domain="web", save_every=0, resume=False, lr=1e-4,
+          ordinal_loss=False, ordinal_weight=1.0):
     if mode != "lora":
         # NOTE (ceiling): a full fine-tune trains fine, but merge/save writes an
         # incompatible span-head checkpoint in gliner2 2.1 that will not reload.
@@ -65,6 +66,8 @@ def train(base: str, rows, out: str, *, mode="lora", epochs=3, max_steps=-1,
     )
     model = GLiNER2.from_pretrained(base)
     trainer = GLiNER2Trainer(model=model, config=cfg)
+    if ordinal_loss:
+        _install_ordinal_loss(trainer, model, rows, ordinal_weight)
     # Resume from the latest checkpoint if one exists and --resume is set.
     train_kwargs: dict = {"train_data": examples}
     if resume:
@@ -91,6 +94,102 @@ def train(base: str, rows, out: str, *, mode="lora", epochs=3, max_steps=-1,
                 "checkpoint — retry with a different --seed, add/clean data, or adjust "
                 "the recipe. Pass sanity_gate=False / --no-sanity-gate to override.")
     return out
+
+
+def ordinal_emd_loss(logits, positions, target_position, num_levels):
+    """Earth mover's distance between softmax(logits) and a one-hot target, over ordered levels.
+
+    `positions` are the levels' original indices (any order, a subset is fine: training
+    drops and shuffles labels); `target_position` is the gold level's original index.
+    The distance is the area between the two CDFs, so a prediction one level off costs
+    less than one three levels off. Normalized by `num_levels - 1`, so it lies in [0, 1].
+    The softmax matches the scoring readout (`softmax(scores / T)` over levels)."""
+    import torch
+    probs = torch.softmax(logits.float(), dim=-1)
+    order = torch.argsort(positions)
+    probs, pos = probs[order], positions[order].float()
+    target_cdf = (pos >= target_position).float()
+    gaps = pos[1:] - pos[:-1]
+    cdf_gap = (torch.cumsum(probs, dim=-1) - target_cdf)[:-1].abs()
+    return (cdf_gap * gaps).sum() / max(num_levels - 1, 1)
+
+
+def _level_positions(label_tokens: list[str], levels: list[str]) -> list[int] | None:
+    """Original level index of each label in a (shuffled, possibly renamed) prompt group.
+    gliner2 may swap level names for `label <i>` (1-based, original order); None if a
+    label is unrecognized, in which case that row gets no ordinal term."""
+    out = []
+    for tok in label_tokens:
+        name = tok.split(" [DESCRIPTION] ")[0]
+        if name in levels:
+            out.append(levels.index(name))
+        elif name.startswith("label ") and name[6:].isdigit() and 1 <= int(name[6:]) <= len(levels):
+            out.append(int(name[6:]) - 1)
+        else:
+            return None
+    return out
+
+
+def _install_ordinal_loss(trainer, model, rows, weight: float) -> None:
+    """Add `weight * ordinal_emd_loss` for `score` rows to gliner2's per-sample
+    classification loss. Only the training dataloader is touched; the model is
+    patched on the instance, so the library is unmodified."""
+    import torch
+    ordered = {decision_text(r): [str(x) for x in r["levels"]]
+               for r in rows if (r.get("type") or "").lower() == "score"}
+    state = {"levels": [], "cursor": 0}
+
+    create_loader = trainer._create_dataloader
+
+    def create_dataloader(*args, **kwargs):
+        loader = create_loader(*args, **kwargs)
+        if not kwargs.get("is_training", True):
+            return loader
+        collate = loader.collate_fn
+
+        def collate_with_levels(items):
+            batch = collate(items)
+            batch.ordinal_levels = [ordered.get(text) for text, _ in items]
+            return batch
+        loader.collate_fn = collate_with_levels
+        return loader
+    trainer._create_dataloader = create_dataloader
+
+    forward, sample_loss = model.forward, model._compute_sample_loss
+
+    def forward_with_batch(batch, *args, **kwargs):
+        state["batch"], state["cursor"] = batch, 0
+        return forward(batch, *args, **kwargs)
+
+    def sample_loss_with_ordinal(*args, **kwargs):
+        i, state["cursor"] = state["cursor"], state["cursor"] + 1
+        losses = sample_loss(*args, **kwargs)
+        batch = state.get("batch")
+        levels = getattr(batch, "ordinal_levels", None)
+        if not levels or levels[i] is None or not model.training:
+            return losses
+        term = _sample_ordinal_term(model, batch, i, levels[i], kwargs)
+        if term is not None:
+            losses["classification"] = losses["classification"] + weight * term
+        return losses
+
+    def _sample_ordinal_term(model, batch, i, levels, kwargs):
+        for group, task_type in enumerate(kwargs["task_types"]):
+            if task_type != "classifications" or not kwargs["embs_per_schema"][group]:
+                continue
+            tokens = batch.schema_tokens_list[i][group]
+            label_tokens = [tokens[k + 1] for k, t in enumerate(tokens[:-1]) if t == "[L]"]
+            positions = _level_positions(label_tokens, levels)
+            gold = kwargs["structure_labels"][group]
+            if positions is None or len(positions) != len(gold) or sum(gold) != 1:
+                return None
+            embs = torch.stack(kwargs["embs_per_schema"][group])[1:]
+            logits = model.classifier(embs).squeeze(-1)
+            pos = torch.tensor(positions, device=logits.device)
+            return ordinal_emd_loss(logits, pos, positions[gold.index(1)], len(levels))
+        return None
+
+    model.forward, model._compute_sample_loss = forward_with_batch, sample_loss_with_ordinal
 
 
 # Fixed discrimination probes, per domain. A healthy triage model scores a confirmed
@@ -232,6 +331,11 @@ def main():
                          "Allows --resume if training is interrupted.")
     ap.add_argument("--resume", action="store_true",
                     help="resume from latest checkpoint in --out dir (requires prior --save-every run)")
+    ap.add_argument("--ordinal-loss", action="store_true",
+                    help="add an ordinal (earth mover's distance) term for `score` rows, so a "
+                         "level farther from gold costs more than an adjacent one (default off)")
+    ap.add_argument("--ordinal-weight", type=float, default=1.0,
+                    help="weight of the --ordinal-loss term added to the classification loss")
     args = ap.parse_args()
 
     from .config import resolve_model
@@ -243,7 +347,8 @@ def main():
                 max_steps=args.max_steps, batch_size=args.batch, grad_accum=args.grad_accum,
                 grad_checkpoint=args.grad_checkpoint or None, max_len=args.max_len or None,
                 seed=args.seed, sanity_gate=not args.no_sanity_gate, gate_domain=args.gate_domain,
-                save_every=args.save_every, resume=args.resume, lr=args.lr)
+                save_every=args.save_every, resume=args.resume, lr=args.lr,
+                ordinal_loss=args.ordinal_loss, ordinal_weight=args.ordinal_weight)
     print(f"[train] saved adapter -> {out}")
     print("[train] fit a calibrator next: python -m haruspex.calibrate "
           f"--model {out} --data <val.jsonl>")
