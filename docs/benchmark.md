@@ -137,6 +137,53 @@ security triage, where it matches the 8B while calling it on ~16 % of items.
 `haruspex.train`; the two eval sets are `deepset/prompt-injections` and
 `xTRam1/safe-guard-prompt-injection`, neither overlapping the training text.
 
+## Follow-up experiments (v0.4 work)
+
+**Multi-source prompt-injection training (leave-one-source-out).** `scripts/convert_pi_multi.py`
+builds a capped, class-balanced, de-duplicated set from four public sources (deepset, safe-guard,
+jackhhao, PromptShield) and writes LOSO splits. One fold run so far: train on deepset + jackhhao +
+PromptShield (2660 rows, 2 epochs, one seed), test on the held-out safe-guard source (n=944, majority
+baseline 0.529):
+
+| model | held-out safe-guard accuracy | ECE |
+|---|---|---|
+| `llm-v2` (single source: deepset only), full 2060-row split | 0.59 (majority 0.684) | 0.41 |
+| LOSO multi-source adapter, balanced 944-row sample | **0.768** | 0.225 |
+| Llama-3.1-8B few-shot (balanced 400-row sample) | 0.925 | n/a |
+
+Training on several sources lifts held-out transfer well above its majority baseline, but it still
+trails the 8B, and calibration on the held-out source is poor (ECE 0.225). The test samples differ
+(944 vs 2060 vs 400 rows), so this is directional, not a paired comparison. Only one fold and one
+seed were run; the other three folds are not done. No adapter from this is published.
+
+**New escalation signals do not fix the OOD problem.** Seed-ensemble disagreement and kNN/Mahalanobis
+distance on the encoder embedding (`scripts/ood_signals.py`), AUROC for ranking wrong answers above
+right ones, `sec-ens` (3 members):
+
+| signal | in-distribution (security test, n=188) | shifted (GUIDE sample, n=300) |
+|---|---|---|
+| 1 - confidence | 0.844 | 0.389 |
+| ensemble disagreement (TV) | 0.832 | 0.365 |
+| kNN distance | 0.730 | 0.384 |
+| Mahalanobis | 0.684 | 0.358 |
+| novelty (shipped gate) | 0.583 | 0.588 |
+
+In distribution, disagreement is as good as confidence but adds nothing over it. Under shift every
+signal falls below 0.5, i.e. wrong answers look *more* trustworthy. This is a negative result; the
+shipped gates are unchanged. (The shift here is a cross-task one, security adapter on GUIDE.)
+
+**Ordinal loss (`--ordinal-loss`, off by default).** On a small smoke run (172 train rows, 3 epochs,
+one seed) score-row MAE was identical with and without it (0.2353, 17 dev score rows). No measured
+benefit; shipped as an opt-in experiment only, and it depends on gliner2 2.1.0 internals.
+
+**Deterministic CVE urgency resolver.** A KEV/EPSS lookup now answers urgency questions only when the
+evidence pins the level (KEV + internet-facing = critical; not in KEV with EPSS < 0.01 and CVSS < 4 =
+low) and defers otherwise. It needs a local feed (`HARUSPEX_CVE_FEED`, built by
+`scripts/fetch_kev_epss.py`). Not benchmarked end to end: few rows name a CVE.
+
+**Serving.** Abstentions now carry `escalate_to` (`human` for soc/guide, where the 8B was worse than
+Haruspex on declined cases; `llm` elsewhere), plus an LRU response cache and `/v1/evaluate_batch`.
+
 ## Caveats
 
 - The security pack is this project's own data; GUIDE (Microsoft, analyst-graded) is the
