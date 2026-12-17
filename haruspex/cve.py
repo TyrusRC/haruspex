@@ -16,11 +16,18 @@ NOTE (ceiling): versions are parsed from free text and compared with a generic
 numeric+letter ordering, not per-ecosystem rules (pre-releases like `2.0-beta9` sort
 wrong). The upgrade path is structured input (purl + version) checked against OSV
 ranges with an ecosystem-aware comparator such as `univers`.
+
+Remediation-urgency questions ("Rate the remediation urgency" for a CVE) are also a
+lookup — CISA KEV membership, EPSS, CVSS — so `CveResolver.resolve_urgency` answers them
+from an optional local feed (path in $HARUSPEX_CVE_FEED, built by
+scripts/fetch_kev_epss.py) and defers (None) unless the evidence pins the level.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 from pathlib import Path
 
@@ -46,6 +53,54 @@ def is_applicability(row: dict) -> bool:
         return False
     q = f"{row.get('question','')} {row.get('state','')}"
     return bool(extract_cve(q)) and bool(_APPLIC_RE.search(row.get("question", "")))
+
+
+_URGENCY_RE = re.compile(r"urgen|priorit|remediat", re.I)
+_URGENCY_LEVELS = ("low", "medium", "high", "critical")
+FEED_ENV = "HARUSPEX_CVE_FEED"
+# Evidence thresholds. Below LOW_EPSS and LOW_CVSS with no KEV listing the level is
+# unambiguous; anything between is a judgment, so it defers.
+LOW_EPSS, LOW_CVSS = 0.01, 4.0
+_INTERNET_RE = re.compile(r"internet[- ](?:facing|exposed)|publicly (?:exposed|accessible)|"
+                          r"externally (?:exposed|facing|reachable)|exposed to the internet", re.I)
+# Any hint of limited reach makes KEV membership alone insufficient (exposure decides).
+_LIMITED_RE = re.compile(r"\b(internal|air-gapped|isolated|no (?:external|network|inbound)|"
+                         r"not (?:internet|externally|publicly)|local(?:ly)?|lan|vlan|"
+                         r"authenticated|behind)\b", re.I)
+
+
+def is_urgency(row: dict) -> bool:
+    """A 'rate the remediation urgency' score question about a named CVE."""
+    if (row.get("type") or "").lower() != "score":
+        return False
+    return (bool(extract_cve(f"{row.get('question','')} {row.get('state','')}"))
+            and bool(_URGENCY_RE.search(row.get("question", ""))))
+
+
+def _number(value, lo: float, hi: float, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or not lo <= value <= hi:
+        raise ValueError(f"CVE feed: {what} must be a number in [{lo}, {hi}], got {value!r}")
+    return float(value)
+
+
+def load_feed(path: str | Path) -> dict:
+    """Validate and normalise a KEV/EPSS feed: {"kev": [cve...], "epss": {cve: 0..1},
+    "cvss": {cve: 0..10}} (epss/cvss optional). Malformed input raises: a half-trusted
+    feed must not silently turn into wrong urgency verdicts."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("kev", []), list) \
+            or not all(isinstance(raw.get(k, {}), dict) for k in ("epss", "cvss")):
+        raise ValueError("CVE feed: expected an object with 'kev' (list), 'epss'/'cvss' (objects)")
+
+    def cve_id(x) -> str:
+        if not isinstance(x, str) or not CVE_RE.fullmatch(x):
+            raise ValueError(f"CVE feed: bad CVE id {x!r}")
+        return x.upper()
+
+    return {"kev": {cve_id(c) for c in raw.get("kev", [])},
+            "epss": {cve_id(c): _number(v, 0, 1, f"epss[{c}]") for c, v in raw.get("epss", {}).items()},
+            "cvss": {cve_id(c): _number(v, 0, 10, f"cvss[{c}]") for c, v in raw.get("cvss", {}).items()}}
 
 
 def _vkey(s: str, strip: bool = True) -> tuple:
@@ -285,18 +340,22 @@ _SEED: dict[str, dict] = {
 
 
 class CveResolver:
-    def __init__(self, ranges: dict | None = None):
+    def __init__(self, ranges: dict | None = None, feed: dict | None = None):
         self.ranges = ranges if ranges is not None else _SEED
+        self.feed = feed   # load_feed() output; None -> urgency questions defer
 
     @classmethod
     def from_dir(cls, model_dir: str | Path) -> "CveResolver":
         """Load `cve_ranges.json` from the model dir, else the built-in seed. A corrupt
         file raises: silently dropping the resolver would hand CVE questions back to
-        the model, the exact failure routing exists to prevent."""
+        the model, the exact failure routing exists to prevent. The urgency feed comes
+        from the file named by $HARUSPEX_CVE_FEED; unset or missing -> urgency defers."""
+        feed_path = os.environ.get(FEED_ENV, "")
+        feed = load_feed(feed_path) if feed_path and Path(feed_path).is_file() else None
         p = Path(model_dir) / "cve_ranges.json"
         if p.exists():
-            return cls(json.loads(p.read_text()))
-        return cls()  # built-in seed
+            return cls(json.loads(p.read_text()), feed)
+        return cls(feed=feed)  # built-in seed
 
     def resolve(self, cve: str, text: str):
         """Return True/False if confident, else None (defer)."""
@@ -326,3 +385,24 @@ class CveResolver:
             if _vkey(v, strip=False)[:len(pk)] == pk:
                 return _in_range(v, br)
         return _in_range(v, e)
+
+    def resolve_urgency(self, row: dict) -> int | None:
+        """Level index into low/medium/high/critical when the feed pins it, else None.
+        - KEV-listed AND stated internet-facing (no limiting hint)      -> critical
+        - not KEV, EPSS < LOW_EPSS and CVSS < LOW_CVSS (both known)     -> low
+        Everything else (no feed, CVE unknown to it, internal exposure, mid-range
+        scores) is a judgment call and defers."""
+        if self.feed is None or not is_urgency(row):
+            return None
+        if tuple(str(x).lower() for x in row.get("levels") or []) != _URGENCY_LEVELS:
+            return None
+        state = str(row.get("state", ""))
+        cve = extract_cve(f"{row.get('question','')} {state}")
+        if cve in self.feed["kev"]:
+            if _INTERNET_RE.search(state) and not _LIMITED_RE.search(state):
+                return _URGENCY_LEVELS.index("critical")
+            return None
+        epss, cvss = self.feed["epss"].get(cve), self.feed["cvss"].get(cve)
+        if epss is not None and cvss is not None and epss < LOW_EPSS and cvss < LOW_CVSS:
+            return _URGENCY_LEVELS.index("low")
+        return None

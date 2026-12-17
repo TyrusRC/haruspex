@@ -7,10 +7,12 @@ branches) and assert the resolver contradicts no gold label in the shipped datas
 """
 
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
-from haruspex.cve import CveResolver, extract_cve, is_applicability
+from haruspex.cve import CveResolver, extract_cve, is_applicability, is_urgency, load_feed
 from haruspex.data import gold_label
 
 R = CveResolver()
@@ -136,6 +138,102 @@ class TestCveResolver(unittest.TestCase):
             if ("yes" if ans else "no") != gold_label(r):
                 wrong.append((cve, r.get("state", "")[:60]))
         self.assertEqual(wrong, [], f"resolver contradicted gold: {wrong}")
+
+
+LEVELS = ["low", "medium", "high", "critical"]
+FEED = {"kev": ["CVE-2023-34362", "cve-2022-40684"],
+        "epss": {"CVE-2024-0001": 0.002, "CVE-2024-0002": 0.4},
+        "cvss": {"CVE-2024-0001": 3.1, "CVE-2024-0002": 3.1}}
+
+
+def _urgency_row(state, levels=LEVELS, question="Rate the remediation urgency.", typ="score"):
+    return {"type": typ, "state": state, "question": question, "levels": levels}
+
+
+def _resolver(feed=FEED):
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "feed.json"
+        path.write_text(json.dumps(feed))
+        return CveResolver(feed=load_feed(path))
+
+
+class TestUrgency(unittest.TestCase):
+    def test_kev_internet_facing_is_critical(self):
+        r = _resolver()
+        row = _urgency_row("A KEV-listed RCE on an internet-facing MFT app (CVE-2023-34362).")
+        self.assertEqual(r.resolve_urgency(row), 3)
+        row = _urgency_row("FortiOS bypass (CVE-2022-40684) on an internet-facing firewall.")
+        self.assertEqual(r.resolve_urgency(row), 3)   # lowercase id in the feed is normalised
+
+    def test_kev_without_clear_exposure_defers(self):
+        r = _resolver()
+        self.assertIsNone(r.resolve_urgency(_urgency_row("CVE-2023-34362 on a host.")))
+        self.assertIsNone(r.resolve_urgency(
+            _urgency_row("CVE-2023-34362 on an internal server, not internet-facing.")))
+
+    def test_low_needs_both_scores_and_no_kev(self):
+        r = _resolver()
+        self.assertEqual(r.resolve_urgency(_urgency_row("CVE-2024-0001 in a batch job.")), 0)
+        self.assertIsNone(r.resolve_urgency(_urgency_row("CVE-2024-0002 in a batch job.")))  # EPSS 0.4
+        self.assertIsNone(_resolver({"kev": [], "epss": {"CVE-2024-0001": 0.002}})
+                          .resolve_urgency(_urgency_row("CVE-2024-0001 in a batch job.")))  # no CVSS
+
+    def test_defers_when_not_pinned(self):
+        r = _resolver()
+        self.assertIsNone(r.resolve_urgency(_urgency_row("CVE-2099-9999 internet-facing.")))  # unknown
+        self.assertIsNone(r.resolve_urgency(_urgency_row("A high-CVSS bug, internet-facing.")))  # no CVE
+        self.assertIsNone(CveResolver().resolve_urgency(
+            _urgency_row("KEV CVE-2023-34362 internet-facing.")))   # no feed
+        self.assertIsNone(r.resolve_urgency(
+            _urgency_row("KEV CVE-2023-34362 internet-facing.", levels=["low", "high"])))
+        self.assertFalse(is_urgency(_urgency_row("CVE-2023-34362", typ="boolean")))
+        self.assertFalse(is_urgency(_urgency_row("CVE-2023-34362", question="Is it affected?")))
+
+    def test_feed_validation(self):
+        for bad in ({"kev": ["not-a-cve"]}, {"epss": {"CVE-2024-0001": 1.5}},
+                    {"cvss": {"CVE-2024-0001": "9"}}, {"kev": "CVE-2024-0001"}, [1],
+                    {"epss": {"CVE-2024-0001": float("nan")}}):
+            with tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "feed.json"
+                path.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    load_feed(path)
+
+    def test_from_dir_reads_feed_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "feed.json"
+            path.write_text(json.dumps(FEED))
+            row = _urgency_row("KEV CVE-2023-34362 on an internet-facing app.")
+            old = os.environ.get("HARUSPEX_CVE_FEED")
+            try:
+                os.environ["HARUSPEX_CVE_FEED"] = str(path)
+                self.assertEqual(CveResolver.from_dir(d).resolve_urgency(row), 3)
+                os.environ["HARUSPEX_CVE_FEED"] = str(Path(d) / "missing.json")
+                self.assertIsNone(CveResolver.from_dir(d).resolve_urgency(row))
+                del os.environ["HARUSPEX_CVE_FEED"]
+                self.assertIsNone(CveResolver.from_dir(d).resolve_urgency(row))
+            finally:
+                if old is None:
+                    os.environ.pop("HARUSPEX_CVE_FEED", None)
+                else:
+                    os.environ["HARUSPEX_CVE_FEED"] = old
+
+    def test_never_contradicts_gold_when_kev_listed(self):
+        """Every shipped urgency row that names a CVE and says it is KEV-listed, resolved
+        against a feed listing it, must match its gold level whenever the resolver answers."""
+        wrong = []
+        for f in sorted((ROOT / "data").glob("security*.jsonl")):
+            for line in f.read_text().splitlines():
+                if not line.strip() or line.startswith("#"):
+                    continue
+                r = json.loads(line)
+                cve = extract_cve(r.get("state", "")) if r.get("category") == "def_cve_urgency" and "KEV" in r.get("state", "") else None
+                if not cve:
+                    continue
+                got = _resolver({"kev": [cve]}).resolve_urgency(r)
+                if got is not None and got != r.get("target"):
+                    wrong.append((cve, r["state"][:60]))
+        self.assertEqual(wrong, [])
 
 
 if __name__ == "__main__":

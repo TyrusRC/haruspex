@@ -164,6 +164,14 @@ class Haruspex:
                         "confidence": 0.0, "source": "model_declined", "cve": cve,
                         "route": "external_cve_lookup", "accept": False, "abstain": True,
                         "reason": "CVE applicability is resolved by a KEV/NVD lookup, not the model"}
+        # CVE urgency: KEV/EPSS lookup answers only when the evidence pins it down.
+        if self.route_cve and t == "score" and self.cve_resolver is not None:
+            idx = self.cve_resolver.resolve_urgency(row)
+            if idx is not None:
+                levels = [str(x) for x in row["levels"]]
+                return {"type": "score", "score": idx, "level": levels[idx],
+                        "confidence": 1.0, "source": "cve_lookup",
+                        "accept": True, "abstain": False}
         # Route cloud/IaC scanner findings to the deterministic resolver (defer if unsure).
         if self.route_cloud and t == "boolean" and self.cloud_resolver is not None:
             from .cloud import is_cloud_finding
